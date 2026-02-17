@@ -4,86 +4,100 @@ import zipfile
 import gradio as gr
 from groq import Groq
 
-# 1. Initialize Groq (Hugging Face handles the secret via environment variables)
+# 1. Initialize Groq
 client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
 
-# 2. Logic Functions
 def get_llm_response(prompt):
     try:
         chat_completion = client.chat.completions.create(
-            messages=[{"role": "user", "content": prompt}],
+            messages=[{"role": "system", "content": "You are a world-class web developer. You build complete, modern, multi-page websites using Tailwind CSS and clean JavaScript."},
+                      {"role": "user", "content": prompt}],
             model="llama-3.3-70b-versatile",
-            temperature=0.5,
-            max_tokens=4096,
+            temperature=0.2, # Lower temperature for more stable code
+            max_tokens=8192, # Max tokens for full multi-page output
         )
         return chat_completion.choices[0].message.content
     except Exception as e:
         return f"Error: {str(e)}"
 
-def create_website_prompt(name, category, inspiration, design_ideas, pages, colors):
+def create_advanced_prompt(name, category, inspiration, design_ideas, pages, colors):
     return f"""
-    You are an expert full-stack web developer. Generate a responsive website:
-    - Name: {name}
-    - Category: {category}
-    - Inspiration: {inspiration}
-    - Design: {design_ideas}
-    - Pages: {pages}
-    - Colors: {colors}
-    
-    Format:
-    ---INDEX_HTML---
-    ...
-    ---STYLE_CSS---
-    ...
-    ---SCRIPT_JS---
-    ...
+    Generate a COMPLETE, production-ready website for: {name}.
+    Category: {category}
+    Inspiration: {inspiration}
+    Pages to build: {pages}
+    Colors: {colors}
+    Extra Instructions: {design_ideas}
+
+    ### RULES:
+    1. Use Tailwind CSS via CDN: <script src="https://cdn.tailwindcss.com"></script>
+    2. Use Lucide Icons or FontAwesome for icons.
+    3. Every page must have a consistent Navigation Bar and Footer.
+    4. Use high-quality placeholder images from Unsplash.
+    5. Write clean, modular JavaScript in script.js for interactions (mobile menu, scroll reveals).
+
+    ### OUTPUT STRUCTURE:
+    Provide every file using this exact header format:
+    ---FILENAME---
+    (Code here)
+
+    I need:
+    - index.html (Home)
+    - style.css (Custom tweaks)
+    - script.js (Interactivity)
+    - AND separate HTML files for every other page requested (e.g., about.html, services.html).
+
+    START GENERATING NOW:
     """
 
-def save_and_zip_files(ai_output):
-    folder_name = "gen_web"
+def dynamic_zip_files(ai_output):
+    folder_name = "generated_site"
     if not os.path.exists(folder_name): os.makedirs(folder_name)
     
-    files_to_create = {
-        "index.html": r"---INDEX_HTML---(.*?)---",
-        "style.css": r"---STYLE_CSS---(.*?)---",
-        "script.js": r"---SCRIPT_JS---(.*)"
-    }
+    # This regex finds all blocks starting with ---FILENAME---
+    # It captures the filename and everything until the next --- or end of string
+    pattern = r"---([a-zA-Z0-9_\.]+?)---(.*?)(?=---[a-zA-Z0-9_\.]+?---|$)"
+    matches = re.findall(pattern, ai_output, re.DOTALL)
     
     file_paths = []
-    for filename, pattern in files_to_create.items():
-        content = re.findall(pattern, ai_output, re.DOTALL)
-        if content:
-            path = os.path.join(folder_name, filename)
-            with open(path, "w") as f: f.write(content[0].strip())
-            file_paths.append(path)
+    for filename, content in matches:
+        filename = filename.strip()
+        path = os.path.join(folder_name, filename)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content.strip())
+        file_paths.append(path)
 
-    zip_path = "website.zip"
+    zip_path = "full_website_package.zip"
     with zipfile.ZipFile(zip_path, 'w') as zipf:
-        for file in file_paths: zipf.write(file, os.path.basename(file))
+        for file in file_paths:
+            zipf.write(file, os.path.basename(file))
     return zip_path
 
-def full_process(name, category, inspiration, design, pages, colors):
-    prompt = create_website_prompt(name, category, inspiration, design, pages, colors)
-    ai_code = get_llm_response(prompt)
-    zip_file = save_and_zip_files(ai_code)
-    return ai_code, zip_file
+def run_app(name, cat, insp, design, pgs, clr):
+    prompt = create_advanced_prompt(name, cat, insp, design, pgs, clr)
+    ai_response = get_llm_response(prompt)
+    zip_file = dynamic_zip_files(ai_response)
+    return ai_response, zip_file
 
-# 3. UI Creation
-with gr.Blocks(theme=gr.themes.Soft()) as demo:
-    gr.Markdown("# 🌐 AI Web Architect")
+# 3. Enhanced UI
+with gr.Blocks(theme=gr.themes.Monochrome()) as demo:
+    gr.Markdown("# 🚀 Professional AI Website Builder")
+    gr.Markdown("Generating multi-page, Tailwind-powered professional sites.")
+    
     with gr.Row():
-        with gr.Column():
-            name = gr.Textbox(label="Brand Name")
-            cat = gr.Textbox(label="Industry")
-            insp = gr.Textbox(label="Style Inspiration")
-            pgs = gr.Textbox(label="Pages Needed")
-            clr = gr.ColorPicker(label="Main Color")
-            dsgn = gr.TextArea(label="Special Instructions")
-            btn = gr.Button("Build Website", variant="primary")
-        with gr.Column():
-            code_out = gr.Code(label="Code Preview", language="html")
-            file_out = gr.File(label="Download ZIP")
+        with gr.Column(scale=1):
+            name = gr.Textbox(label="Project Name", placeholder="e.g. Seminary of Sacred Knowledge")
+            cat = gr.Textbox(label="Industry", placeholder="e.g. Education / Religion")
+            pgs = gr.Textbox(label="Pages (Comma separated)", value="index.html, about.html, courses.html, contact.html")
+            clr = gr.ColorPicker(label="Brand Theme Color")
+            insp = gr.Textbox(label="Inspiration", placeholder="e.g. Modern, Minimalist, Academic")
+            dsgn = gr.TextArea(label="Specific Content/Ideas", placeholder="Include details like 'Add a registration form'...")
+            btn = gr.Button("Build Complete Site", variant="primary")
+        
+        with gr.Column(scale=2):
+            code_preview = gr.Code(label="Full Source Code Output", language="markdown", lines=30)
+            download = gr.File(label="Download Full Project (ZIP)")
 
-    btn.click(full_process, [name, cat, insp, dsgn, pgs, clr], [code_out, file_out])
+    btn.click(run_app, [name, cat, insp, dsgn, pgs, clr], [code_preview, download])
 
 demo.launch()
