@@ -1,2 +1,3 @@
-groq
 gradio
+groq
+python-dotenv
