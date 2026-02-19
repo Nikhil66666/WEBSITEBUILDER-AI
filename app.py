@@ -96,36 +96,47 @@ def llm(system: str, user: str, max_tokens: int = 6000, temperature: float = 0.2
                 err_str = str(e).lower()
                 last_err = e
 
-                # Decide whether to retry
-                is_rate_limit  = "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str
-                is_server_err  = any(x in err_str for x in ("503", "502", "overloaded", "unavailable", "timeout"))
-                should_retry   = is_rate_limit or is_server_err
+                # ── Detect daily token limit (TPD) exhaustion ─────────────────
+                # This is a hard daily cap — retrying won't help until midnight UTC.
+                # Retry-After will be hundreds of seconds (e.g. 447s = ~7 min).
+                is_tpd = "tokens per day" in err_str or "tpd" in err_str
+                if is_tpd:
+                    # Extract the human-readable wait time from the error message
+                    import re as _re
+                    m = _re.search(r"please try again in ([^\.']+)", str(e), _re.IGNORECASE)
+                    wait_hint = m.group(1).strip() if m else "a few minutes"
+                    raise RuntimeError(
+                        f"⏳ Daily token limit reached (100,000 tokens/day on Groq free tier).\n"
+                        f"Please try again in {wait_hint}.\n"
+                        f"💡 Tip: Upgrade to Groq Dev tier at console.groq.com/settings/billing "
+                        f"for higher limits."
+                    ) from e
+
+                # ── Decide whether to retry RPM / server errors ───────────────
+                is_rate_limit = "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str
+                is_server_err = any(x in err_str for x in ("503", "502", "overloaded", "unavailable", "timeout"))
+                should_retry  = is_rate_limit or is_server_err
 
                 if not should_retry or attempt == _MAX_RETRIES - 1:
-                    # Permanent error or retries exhausted — raise so the caller sees it
                     raise
 
-                # Exponential backoff with ±30% jitter so parallel workers don't
-                # all wake up and hammer the API at the same moment
+                # Exponential backoff with ±30% jitter
                 wait = _BASE_BACKOFF * (2 ** attempt)
-                wait *= (0.7 + random.random() * 0.6)   # jitter: 70%–130% of wait
-                # For rate limits, honour Retry-After header but cap at 60s.
-                # If Groq asks us to wait > 60s, the request pool is overloaded —
-                # fail fast rather than freezing the build for 6+ minutes.
+                wait *= (0.7 + random.random() * 0.6)
+
+                # Honour Retry-After header but cap at 60s.
+                # Groq sometimes sends 400s+ here for TPD — we caught that above,
+                # so anything reaching here should be a short RPM cooldown.
                 _MAX_RETRY_WAIT = 60.0
                 if hasattr(e, "response") and e.response is not None:
                     retry_after = e.response.headers.get("Retry-After")
                     if retry_after:
                         try:
                             header_wait = float(retry_after)
-                            if header_wait > _MAX_RETRY_WAIT:
-                                raise RuntimeError(
-                                    f"Groq rate limit: Retry-After={header_wait:.0f}s exceeds "
-                                    f"cap of {_MAX_RETRY_WAIT:.0f}s. Try again in a minute."
-                                ) from e
-                            wait = max(wait, header_wait)
-                        except (ValueError, RuntimeError):
-                            raise
+                            wait = min(max(wait, header_wait), _MAX_RETRY_WAIT)
+                        except ValueError:
+                            pass
+
                 kind = "rate limit 429" if is_rate_limit else "server error"
                 import sys
                 print(f"[llm] {kind} — retry {attempt+1}/{_MAX_RETRIES} in {wait:.1f}s", file=sys.stderr)
@@ -1472,7 +1483,18 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
     log("🗺️  Phase 1 — Site Manifest")
     yield emit(make_loading_screen("Planning site structure & pages…", brand))
 
-    manifest = generate_manifest(name, category, inspiration, color, pages_raw, general_brief)
+    try:
+        manifest = generate_manifest(name, category, inspiration, color, pages_raw, general_brief)
+    except Exception as e:
+        err_msg = str(e)
+        log(f"❌ {err_msg}")
+        yield (
+            log.get(),
+            make_loading_screen(f"❌ {err_msg[:120]}", brand),
+            "", None, {}, [],
+        )
+        return
+
     manifest["industry"] = category
     manifest["style"]    = inspiration
     valid_files = [p["file"] for p in manifest["pages"]]
@@ -2195,7 +2217,7 @@ footer.svelte-1ax1toq { display: none !important; }
 """
 
 import warnings as _warnings
-_warnings.filterwarnings("ignore", category=UserWarning, module="gradio")
+_warnings.filterwarnings("ignore", category=UserWarning, module=r"gradio.*")
 
 with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
                css=CUSTOM_CSS, title="AI Website Builder Pro") as demo:
