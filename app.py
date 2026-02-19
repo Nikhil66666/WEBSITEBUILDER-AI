@@ -36,11 +36,27 @@ from groq import Groq
 # ─────────────────────────────────────────────────────────────────────────────
 # LLM
 # ─────────────────────────────────────────────────────────────────────────────
-client = Groq(api_key=os.environ.get("GROQ_API_KEY"))
+# ─────────────────────────────────────────────────────────────────────────────
+# LLM
+# ─────────────────────────────────────────────────────────────────────────────
+_groq_client = None
+
+def _get_client():
+    """Lazy Groq client — shows a clear error if GROQ_API_KEY is missing."""
+    global _groq_client
+    if _groq_client is None:
+        key = os.environ.get("GROQ_API_KEY", "").strip()
+        if not key:
+            raise RuntimeError(
+                "GROQ_API_KEY is not set. "
+                "Add it as a Space secret: Settings → Variables and secrets."
+            )
+        _groq_client = Groq(api_key=key)
+    return _groq_client
 
 def llm(system: str, user: str, max_tokens: int = 8000, temperature: float = 0.2) -> str:
     try:
-        r = client.chat.completions.create(
+        r = _get_client().chat.completions.create(
             messages=[{"role": "system", "content": system},
                       {"role": "user",   "content": user}],
             model="llama-3.3-70b-versatile",
@@ -1328,11 +1344,14 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
                  page_briefs_json, progress=gr.Progress()):
 
     if not name.strip():
-        yield "❌ Please enter a project name.", make_loading_screen("Waiting for input…", color), "", None
+        yield (
+            "❌ Please enter a project name.",
+            make_loading_screen("Waiting for input…", color),
+            "", None, {}, [],
+        )
         return
 
-    log      = _ThreadSafeLog()
-    log_str  = log.get          # callable alias
+    log = _ThreadSafeLog()
 
     def emit(preview_html="", source="", zip_path=None, state=None, page_choices=None):
         """Yield current state. page_choices=[] means no dropdown update; non-empty updates it."""
@@ -2086,7 +2105,7 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
     watch hero sections, grids, and CTAs appear in real time across your whole site.
     """)
 
-    with gr.Row(equal_height=False):
+    with gr.Row():
 
         # ── LEFT PANEL ─────────────────────────────────────────────────────
         with gr.Column(scale=1, min_width=400):
@@ -2377,6 +2396,10 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
     ---
     💡 **Workflow:** Paste URL → Scrape → Build → Enable Edit Mode → click any section → describe change → Regenerate → Download
     """)
+
+# queue() must be called at module level for HuggingFace Spaces
+# (Spaces imports app.py directly, __main__ block never runs)
+demo.queue()
 
 if __name__ == "__main__":
     demo.launch(share=False)
