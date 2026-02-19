@@ -450,6 +450,8 @@ ABSOLUTE RULES:
 6. All internal links MUST use exactly the filenames provided. No invented filenames.
 7. Make it visually striking and polished — this section will sit inside a $5,000 custom website.
 8. Add data-reveal attribute to the <section> tag for scroll animation.
+9. DIVERSITY: When creating grids/cards, every item MUST have unique content (icon, title, text). Do NOT repeat.
+10. CONTRAST: Ensure text is legible. Use text-white on dark backgrounds, text-gray-900 on light.
 """
 
 # Unsplash photo IDs by topic for reliable URLs
@@ -1143,7 +1145,8 @@ _IMAGE_SIZES = {
 
 def _unsplash_url(query: str, size: str = "800x500", seed: int = 0) -> str:
     q = query.strip().replace(" ", ",")
-    return f"https://source.unsplash.com/{size}/?{q},{seed}"
+    # Use 'sig' parameter to force unique images for the same query
+    return f"https://source.unsplash.com/{size}/?{q}&sig={seed}"
 
 
 def inject_unsplash_images(html: str, section_spec: dict, seed_offset: int = 0) -> str:
