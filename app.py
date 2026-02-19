@@ -109,14 +109,23 @@ def llm(system: str, user: str, max_tokens: int = 6000, temperature: float = 0.2
                 # all wake up and hammer the API at the same moment
                 wait = _BASE_BACKOFF * (2 ** attempt)
                 wait *= (0.7 + random.random() * 0.6)   # jitter: 70%–130% of wait
-                # For rate limits, also honour the Retry-After header if present
+                # For rate limits, honour Retry-After header but cap at 60s.
+                # If Groq asks us to wait > 60s, the request pool is overloaded —
+                # fail fast rather than freezing the build for 6+ minutes.
+                _MAX_RETRY_WAIT = 60.0
                 if hasattr(e, "response") and e.response is not None:
                     retry_after = e.response.headers.get("Retry-After")
                     if retry_after:
                         try:
-                            wait = max(wait, float(retry_after))
-                        except ValueError:
-                            pass
+                            header_wait = float(retry_after)
+                            if header_wait > _MAX_RETRY_WAIT:
+                                raise RuntimeError(
+                                    f"Groq rate limit: Retry-After={header_wait:.0f}s exceeds "
+                                    f"cap of {_MAX_RETRY_WAIT:.0f}s. Try again in a minute."
+                                ) from e
+                            wait = max(wait, header_wait)
+                        except (ValueError, RuntimeError):
+                            raise
                 kind = "rate limit 429" if is_rate_limit else "server error"
                 import sys
                 print(f"[llm] {kind} — retry {attempt+1}/{_MAX_RETRIES} in {wait:.1f}s", file=sys.stderr)
@@ -2185,6 +2194,9 @@ CUSTOM_CSS = """
 footer.svelte-1ax1toq { display: none !important; }
 """
 
+import warnings as _warnings
+_warnings.filterwarnings("ignore", category=UserWarning, module="gradio")
+
 with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
                css=CUSTOM_CSS, title="AI Website Builder Pro") as demo:
 
@@ -2263,7 +2275,7 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
                         )
                         preview_page_dd = gr.Dropdown(
                             label="Viewing page", choices=["index.html"], value="index.html",
-                            scale=2, interactive=True,
+                            scale=2, interactive=True, allow_custom_value=True,
                         )
                     gr.Markdown(
                         "<small>Use the **🖥️ Desktop · 📱 Tablet · 📲 Mobile** buttons in the preview "
