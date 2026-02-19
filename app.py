@@ -34,12 +34,25 @@ import gradio as gr
 from groq import Groq
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LLM
-# ─────────────────────────────────────────────────────────────────────────────
-# ─────────────────────────────────────────────────────────────────────────────
-# LLM
+# LLM  — with retry, exponential backoff, and concurrency cap
+#
+# Groq free-tier limits (llama-3.3-70b-versatile):
+#   • 30 requests / minute
+#   • 6,000 tokens / minute
+#   • 6,000 tokens / request (max_tokens cap)
+#
+# With 8 parallel workers we can spike past 30 RPM instantly.
+# Fix: a semaphore caps true concurrency; exponential backoff with jitter
+# retries 429 (rate limit) and 503 (overloaded) automatically.
+# All other errors are surfaced immediately so the user sees what went wrong.
 # ─────────────────────────────────────────────────────────────────────────────
 _groq_client = None
+# Semaphore: max simultaneous in-flight requests to Groq
+# 4 is safe for free tier; raise to 6-8 if you have a paid key
+_GROQ_SEMAPHORE = threading.Semaphore(4)
+_MAX_RETRIES    = 5
+_BASE_BACKOFF   = 2.0   # seconds — doubles each retry
+
 
 def _get_client():
     """Lazy Groq client — shows a clear error if GROQ_API_KEY is missing."""
@@ -54,18 +67,62 @@ def _get_client():
         _groq_client = Groq(api_key=key)
     return _groq_client
 
-def llm(system: str, user: str, max_tokens: int = 8000, temperature: float = 0.2) -> str:
-    try:
-        r = _get_client().chat.completions.create(
-            messages=[{"role": "system", "content": system},
-                      {"role": "user",   "content": user}],
-            model="llama-3.3-70b-versatile",
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-        return r.choices[0].message.content or ""
-    except Exception as e:
-        return f"<!-- LLM ERROR: {e} -->"
+
+def llm(system: str, user: str, max_tokens: int = 6000, temperature: float = 0.2) -> str:
+    """
+    Call Groq with automatic retry on rate-limit / server errors.
+    Concurrency is capped by _GROQ_SEMAPHORE to avoid bursting past RPM limits.
+    Returns the model's text on success, raises on permanent failure.
+    """
+    import time, random
+
+    # Cap max_tokens at Groq's per-request limit for this model
+    max_tokens = min(max_tokens, 6000)
+
+    last_err = None
+    for attempt in range(_MAX_RETRIES):
+        with _GROQ_SEMAPHORE:
+            try:
+                r = _get_client().chat.completions.create(
+                    messages=[{"role": "system", "content": system},
+                              {"role": "user",   "content": user}],
+                    model="llama-3.3-70b-versatile",
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                return r.choices[0].message.content or ""
+
+            except Exception as e:
+                err_str = str(e).lower()
+                last_err = e
+
+                # Decide whether to retry
+                is_rate_limit  = "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str
+                is_server_err  = any(x in err_str for x in ("503", "502", "overloaded", "unavailable", "timeout"))
+                should_retry   = is_rate_limit or is_server_err
+
+                if not should_retry or attempt == _MAX_RETRIES - 1:
+                    # Permanent error or retries exhausted — raise so the caller sees it
+                    raise
+
+                # Exponential backoff with ±30% jitter so parallel workers don't
+                # all wake up and hammer the API at the same moment
+                wait = _BASE_BACKOFF * (2 ** attempt)
+                wait *= (0.7 + random.random() * 0.6)   # jitter: 70%–130% of wait
+                # For rate limits, also honour the Retry-After header if present
+                if hasattr(e, "response") and e.response is not None:
+                    retry_after = e.response.headers.get("Retry-After")
+                    if retry_after:
+                        try:
+                            wait = max(wait, float(retry_after))
+                        except ValueError:
+                            pass
+                kind = "rate limit 429" if is_rate_limit else "server error"
+                import sys
+                print(f"[llm] {kind} — retry {attempt+1}/{_MAX_RETRIES} in {wait:.1f}s", file=sys.stderr)
+                time.sleep(wait)
+
+    raise last_err  # unreachable but satisfies linters
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PHASE 1 — Site Manifest
@@ -1317,27 +1374,61 @@ class _ThreadSafeLog:
 def _gen_nav_footer(args):
     """Worker: generate nav+footer for one page. Returns (file, nav_html, footer_html)."""
     manifest, page_file, valid_files = args
-    raw = llm(NAV_FOOTER_SYSTEM, build_nav_footer_prompt(manifest, page_file), max_tokens=2500)
-    nav_html, footer_html = extract_nav_footer(raw)
-    nav_html    = fix_links(nav_html,    valid_files)
-    footer_html = fix_links(footer_html, valid_files)
-    return page_file, nav_html, footer_html
+    try:
+        raw = llm(NAV_FOOTER_SYSTEM, build_nav_footer_prompt(manifest, page_file), max_tokens=2500)
+        nav_html, footer_html = extract_nav_footer(raw)
+        nav_html    = fix_links(nav_html,    valid_files)
+        footer_html = fix_links(footer_html, valid_files)
+        return page_file, nav_html, footer_html
+    except Exception as e:
+        # Minimal fallback nav/footer so page assembly still works
+        site = manifest.get("site_name", "Site")
+        pages = manifest.get("pages", [])
+        links = " ".join(f'<a href="{p["file"]}" class="nav-link px-3 py-2">{p["title"]}</a>' for p in pages)
+        nav_fb   = f'<nav class="bg-white shadow sticky top-0 z-50 px-6 py-4 flex items-center gap-4"><span class="font-bold">{site}</span>{links}</nav>'
+        foot_fb  = f'<footer class="bg-gray-900 text-white py-8 text-center"><p>© {site}</p></footer>'
+        return page_file, nav_fb, foot_fb
 
 
 def _plan_page_sections(args):
     """Worker: plan sections for one page. Returns (file, section_plan)."""
     page, manifest, general_brief, page_brief = args
-    plan = plan_sections(page, manifest, general_brief, page_brief)
-    return page["file"], plan
+    try:
+        plan = plan_sections(page, manifest, general_brief, page_brief)
+        return page["file"], plan
+    except Exception:
+        # Minimal 3-section fallback plan
+        fallback_plan = [
+            {"id": "hero",     "type": "hero",     "heading": page["title"], "content_brief": page_brief, "layout_hint": "centered", "has_image": False, "image_query": ""},
+            {"id": "content",  "type": "grid",     "heading": "Overview",    "content_brief": page_brief, "layout_hint": "grid",    "has_image": False, "image_query": ""},
+            {"id": "cta",      "type": "cta_banner","heading":"Get Started", "content_brief": page_brief, "layout_hint": "centered", "has_image": False, "image_query": ""},
+        ]
+        return page["file"], fallback_plan
 
 
 def _gen_section_worker(args):
-    """Worker: generate one section. Returns (index, clean_html)."""
+    """
+    Worker: generate one section. Returns (index, clean_html).
+    On API failure after all retries, returns a clearly-marked fallback section
+    so the critic can flag and attempt a fix, rather than crashing the futures pool.
+    """
     idx, section, page, manifest, general_brief, valid_files = args
-    raw   = generate_section(section, page, manifest, general_brief, valid_files)
-    clean = clean_section_html(raw)
-    clean = fix_links(clean, valid_files)
-    return idx, clean
+    try:
+        raw   = generate_section(section, page, manifest, general_brief, valid_files)
+        clean = clean_section_html(raw)
+        clean = fix_links(clean, valid_files)
+        return idx, clean
+    except Exception as e:
+        err_msg = str(e)[:150].replace('"', "'")
+        fallback = (
+            f'<section data-section-id="{section["id"]}" data-reveal>'
+            f'<div class="py-20 text-center bg-red-50">'
+            f'<h2 class="text-2xl font-bold text-red-600 mb-3">⚠️ Section generation failed</h2>'
+            f'<p class="text-gray-600">API error — critic will attempt a fix.</p>'
+            f'<p class="text-xs text-gray-400 mt-2">{err_msg}</p>'
+            f'</div></section>'
+        )
+        return idx, fallback
 
 
 def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
@@ -1363,8 +1454,9 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
         page_briefs = {}
 
     brand      = color or "#2563eb"
-    # Cap workers: Groq rate-limits per-minute so >8 parallel gives diminishing returns
-    MAX_WORKERS = 8
+    # Must match _GROQ_SEMAPHORE value — no point queuing more workers than
+    # the semaphore lets through simultaneously
+    MAX_WORKERS = 4
 
     # ── Phase 1: Manifest ─────────────────────────────────────────────────
     progress(0.03, desc="🗺️  Planning site structure…")
