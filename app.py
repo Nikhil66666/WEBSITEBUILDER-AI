@@ -34,115 +34,197 @@ import gradio as gr
 from groq import Groq
 
 # ─────────────────────────────────────────────────────────────────────────────
-# LLM  — with retry, exponential backoff, and concurrency cap
+# LLM — multi-key pool with automatic rotation
 #
-# Groq free-tier limits (llama-3.3-70b-versatile):
-#   • 30 requests / minute
-#   • 6,000 tokens / minute
-#   • 6,000 tokens / request (max_tokens cap)
+# How it works:
+#   • Reads GROQ_API_KEY  (primary) and GROQ_API_KEY_2 … GROQ_API_KEY_5 (extras)
+#   • Keys are tried in order. On rate-limit or daily exhaustion the pool
+#     immediately rotates to the next healthy key.
+#   • A key that hits its daily TPD limit is marked "exhausted" and skipped
+#     for the rest of the session (no point retrying it — it won't recover
+#     until midnight UTC).
+#   • Per-minute 429s are retried with exponential backoff on the SAME key
+#     before rotating (they recover in seconds, not hours).
+#   • Semaphore caps simultaneous in-flight requests across ALL keys combined.
 #
-# With 8 parallel workers we can spike past 30 RPM instantly.
-# Fix: a semaphore caps true concurrency; exponential backoff with jitter
-# retries 429 (rate limit) and 503 (overloaded) automatically.
-# All other errors are surfaced immediately so the user sees what went wrong.
+# Setup on HuggingFace Spaces:
+#   Settings → Variables and secrets → add:
+#     GROQ_API_KEY    gsk_aaa...
+#     GROQ_API_KEY_2  gsk_bbb...
+#     GROQ_API_KEY_3  gsk_ccc...   (optional)
 # ─────────────────────────────────────────────────────────────────────────────
-_groq_client = None
-# Semaphore: max simultaneous in-flight requests to Groq
-# 4 is safe for free tier; raise to 6-8 if you have a paid key
-_GROQ_SEMAPHORE = threading.Semaphore(4)
-_MAX_RETRIES    = 5
-_BASE_BACKOFF   = 2.0   # seconds — doubles each retry
+import time as _time
+import random as _random
+import sys as _sys
+
+_GROQ_SEMAPHORE  = threading.Semaphore(4)   # max simultaneous in-flight requests
+_MAX_RETRIES     = 3                         # per-key RPM retries before rotating
+_BASE_BACKOFF    = 2.0                       # seconds
+_MAX_RETRY_WAIT  = 60.0                      # cap on Retry-After header
 
 
-def _get_client():
-    """Lazy Groq client — shows a clear error if GROQ_API_KEY is missing."""
-    global _groq_client
-    if _groq_client is None:
-        key = os.environ.get("GROQ_API_KEY", "").strip()
-        if not key:
+class _KeyPool:
+    """
+    Thread-safe pool of Groq API keys.
+    Rotates on rate-limit; permanently removes daily-exhausted keys.
+    """
+    def __init__(self):
+        self._lock      = threading.Lock()
+        self._clients   = []   # list of (key_label, Groq client)
+        self._exhausted = set()
+        self._idx       = 0
+        self._ready     = False
+
+    def _load(self):
+        """Discover keys from env and build clients. Called lazily on first use."""
+        if self._ready:
+            return
+        key_names = ["GROQ_API_KEY"] + [f"GROQ_API_KEY_{i}" for i in range(2, 6)]
+        for name in key_names:
+            val = os.environ.get(name, "").strip()
+            if val:
+                self._clients.append((name, Groq(api_key=val)))
+        if not self._clients:
             raise RuntimeError(
-                "GROQ_API_KEY is not set. "
-                "Add it as a Space secret: Settings → Variables and secrets."
+                "No Groq API key found.\n"
+                "Add GROQ_API_KEY as a Space secret: Settings → Variables and secrets.\n"
+                "You can add up to 5 keys (GROQ_API_KEY, GROQ_API_KEY_2 … GROQ_API_KEY_5) "
+                "for automatic rotation when one runs out."
             )
-        _groq_client = Groq(api_key=key)
-    return _groq_client
+        self._ready = True
+
+    def current(self):
+        with self._lock:
+            self._load()
+            label, client = self._clients[self._idx % len(self._clients)]
+            return label, client
+
+    def rotate(self, exhausted_label=None):
+        """
+        Move to the next available key.
+        If exhausted_label is set, mark that key as dead for the session.
+        Returns (new_label, new_client) or raises if all keys are dead.
+        """
+        with self._lock:
+            self._load()
+            if exhausted_label:
+                self._exhausted.add(exhausted_label)
+                # Remove exhausted key from pool permanently
+                self._clients = [(l, c) for l, c in self._clients if l not in self._exhausted]
+                if not self._clients:
+                    raise RuntimeError(
+                        "⚠️ All Groq API keys have reached their daily token limit.\n"
+                        "Limits reset at midnight UTC. Add more keys or wait until then.\n"
+                        "💡 console.groq.com/settings/billing — upgrade for higher limits."
+                    )
+                self._idx = 0
+            else:
+                self._idx = (self._idx + 1) % len(self._clients)
+            label, client = self._clients[self._idx % len(self._clients)]
+            return label, client
+
+    @property
+    def n_keys(self):
+        with self._lock:
+            self._load()
+            return len(self._clients)
+
+
+_KEY_POOL = _KeyPool()
 
 
 def llm(system: str, user: str, max_tokens: int = 6000, temperature: float = 0.2) -> str:
     """
-    Call Groq with automatic retry on rate-limit / server errors.
-    Concurrency is capped by _GROQ_SEMAPHORE to avoid bursting past RPM limits.
-    Returns the model's text on success, raises on permanent failure.
+    Call Groq with automatic key rotation and per-key retry/backoff.
+
+    Flow per call:
+      1. Acquire semaphore (caps global concurrency)
+      2. Try current key up to _MAX_RETRIES times for RPM errors
+      3. On TPD (daily limit): mark key exhausted, rotate immediately, retry
+      4. On RPM (per-minute limit): exponential backoff on same key, then rotate
+      5. If all keys exhausted: raise with clear user message
     """
-    import time, random
+    max_tokens   = min(max_tokens, 6000)
+    keys_tried   = set()
+    last_err     = None
 
-    # Cap max_tokens at Groq's per-request limit for this model
-    max_tokens = min(max_tokens, 6000)
+    # Outer loop: rotate through keys on exhaustion
+    while True:
+        label, client = _KEY_POOL.current()
 
-    last_err = None
-    for attempt in range(_MAX_RETRIES):
-        with _GROQ_SEMAPHORE:
-            try:
-                r = _get_client().chat.completions.create(
-                    messages=[{"role": "system", "content": system},
-                              {"role": "user",   "content": user}],
-                    model="llama-3.3-70b-versatile",
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-                return r.choices[0].message.content or ""
+        if label in keys_tried and len(keys_tried) >= _KEY_POOL.n_keys:
+            # Tried every remaining key at least once — give up
+            raise last_err or RuntimeError("All Groq API keys failed.")
 
-            except Exception as e:
-                err_str = str(e).lower()
-                last_err = e
+        keys_tried.add(label)
 
-                # ── Detect daily token limit (TPD) exhaustion ─────────────────
-                # This is a hard daily cap — retrying won't help until midnight UTC.
-                # Retry-After will be hundreds of seconds (e.g. 447s = ~7 min).
-                is_tpd = "tokens per day" in err_str or "tpd" in err_str
-                if is_tpd:
-                    # Extract the human-readable wait time from the error message
-                    import re as _re
-                    m = _re.search(r"please try again in ([^\.']+)", str(e), _re.IGNORECASE)
-                    wait_hint = m.group(1).strip() if m else "a few minutes"
-                    raise RuntimeError(
-                        f"⏳ Daily token limit reached (100,000 tokens/day on Groq free tier).\n"
-                        f"Please try again in {wait_hint}.\n"
-                        f"💡 Tip: Upgrade to Groq Dev tier at console.groq.com/settings/billing "
-                        f"for higher limits."
-                    ) from e
+        # Inner loop: retry same key on RPM errors
+        for attempt in range(_MAX_RETRIES):
+            with _GROQ_SEMAPHORE:
+                try:
+                    r = client.chat.completions.create(
+                        messages=[{"role": "system", "content": system},
+                                  {"role": "user",   "content": user}],
+                        model="llama-3.3-70b-versatile",
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                    )
+                    return r.choices[0].message.content or ""
 
-                # ── Decide whether to retry RPM / server errors ───────────────
-                is_rate_limit = "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str
-                is_server_err = any(x in err_str for x in ("503", "502", "overloaded", "unavailable", "timeout"))
-                should_retry  = is_rate_limit or is_server_err
+                except Exception as e:
+                    err_str  = str(e).lower()
+                    last_err = e
 
-                if not should_retry or attempt == _MAX_RETRIES - 1:
-                    raise
-
-                # Exponential backoff with ±30% jitter
-                wait = _BASE_BACKOFF * (2 ** attempt)
-                wait *= (0.7 + random.random() * 0.6)
-
-                # Honour Retry-After header but cap at 60s.
-                # Groq sometimes sends 400s+ here for TPD — we caught that above,
-                # so anything reaching here should be a short RPM cooldown.
-                _MAX_RETRY_WAIT = 60.0
-                if hasattr(e, "response") and e.response is not None:
-                    retry_after = e.response.headers.get("Retry-After")
-                    if retry_after:
+                    # ── Daily token limit (TPD) — rotate key immediately ──────
+                    is_tpd = "tokens per day" in err_str or "tpd" in err_str
+                    if is_tpd:
+                        m = re.search(r"please try again in ([^\.']+)", str(e), re.IGNORECASE)
+                        wait_hint = m.group(1).strip() if m else "a few minutes"
+                        print(f"[llm] {label}: daily limit hit — rotating to next key", file=_sys.stderr)
                         try:
-                            header_wait = float(retry_after)
-                            wait = min(max(wait, header_wait), _MAX_RETRY_WAIT)
-                        except ValueError:
-                            pass
+                            new_label, _ = _KEY_POOL.rotate(exhausted_label=label)
+                            print(f"[llm] switched to {new_label}", file=_sys.stderr)
+                        except RuntimeError:
+                            raise RuntimeError(
+                                f"⏳ All API keys have hit their daily token limit.\n"
+                                f"Resets at midnight UTC (next reset in ~{wait_hint}).\n"
+                                f"💡 Add more keys or upgrade at console.groq.com/settings/billing"
+                            ) from e
+                        break  # break inner loop → outer loop retries with new key
 
-                kind = "rate limit 429" if is_rate_limit else "server error"
-                import sys
-                print(f"[llm] {kind} — retry {attempt+1}/{_MAX_RETRIES} in {wait:.1f}s", file=sys.stderr)
-                time.sleep(wait)
+                    # ── Per-minute rate limit (RPM) — backoff then rotate ─────
+                    is_rpm = "429" in err_str or "rate limit" in err_str or "rate_limit" in err_str
+                    is_srv = any(x in err_str for x in ("503", "502", "overloaded", "unavailable", "timeout"))
 
-    raise last_err  # unreachable but satisfies linters
+                    if not (is_rpm or is_srv):
+                        raise   # auth error, bad request, etc — don't retry
+
+                    if attempt == _MAX_RETRIES - 1:
+                        # Exhausted retries on this key — rotate to next
+                        print(f"[llm] {label}: {_MAX_RETRIES} RPM retries exhausted — rotating", file=_sys.stderr)
+                        _KEY_POOL.rotate()
+                        break   # break inner → outer loop tries next key
+
+                    # Backoff before retrying same key
+                    wait = _BASE_BACKOFF * (2 ** attempt)
+                    wait *= 0.7 + _random.random() * 0.6   # ±30% jitter
+
+                    if hasattr(e, "response") and e.response is not None:
+                        retry_after = e.response.headers.get("Retry-After")
+                        if retry_after:
+                            try:
+                                wait = min(max(wait, float(retry_after)), _MAX_RETRY_WAIT)
+                            except ValueError:
+                                pass
+
+                    kind = "RPM 429" if is_rpm else "server err"
+                    print(f"[llm] {label}: {kind} — retry {attempt+1}/{_MAX_RETRIES} in {wait:.1f}s", file=_sys.stderr)
+                    _time.sleep(wait)
+
+        else:
+            # Inner for-loop completed without break → success already returned
+            # (this branch never actually runs due to the return inside)
+            pass
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PHASE 1 — Site Manifest
