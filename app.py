@@ -1468,6 +1468,60 @@ _MIN_SECTION_CHARS  = 300   # fewer chars = definitely thin / truncated
 _MIN_HEADING_COUNT  = 1     # must have at least one <h1>–<h6>
 
 
+
+def clean_section_html(html: str) -> str:
+    """
+    Clean up LLM-generated HTML:
+    - Remove markdown code fences
+    - Remove DOCTYPE/html/body tags if present (we need a section)
+    - Trim whitespace
+    """
+    if not html:
+        return ""
+    # Remove markdown code blocks
+    html = re.sub(r'```html\s*', '', html)
+    html = re.sub(r'```\s*', '', html)
+    
+    # Remove full document structure if present
+    html = re.sub(r'<!DOCTYPE html>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'<html[^>]*>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'</html>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'<head>.*?</head>', '', html, flags=re.IGNORECASE | re.DOTALL)
+    html = re.sub(r'<body[^>]*>', '', html, flags=re.IGNORECASE)
+    html = re.sub(r'</body>', '', html, flags=re.IGNORECASE)
+    
+    return html.strip()
+
+
+def fix_links(html: str, valid_files: list[str]) -> str:
+    """
+    Ensure internal links point to valid .html files.
+    """
+    if not html:
+        return ""
+    
+    def repl(m):
+        # m.group(1) is the quote (" or '), m.group(2) is the url
+        quote = m.group(1)
+        url = m.group(2).strip()
+        
+        # If it's already a valid file, keep it
+        if url in valid_files:
+            return f'href={quote}{url}{quote}'
+            
+        # If it's a page name without extension (e.g. "about"), check for "about.html"
+        candidate = f"{url}.html"
+        if candidate in valid_files:
+            return f'href={quote}{candidate}{quote}'
+            
+        # Otherwise return as is
+        return m.group(0)
+        
+    # Regex to find href attributes: href="url" or href='url'
+    # strict enough to avoid messing up other attributes
+    return re.sub(r'href=(["\'])([^"\']+)\1', repl, html)
+
+
 def _critic_check(section_html: str, section_spec: dict) -> tuple[bool, list[str]]:
     """
     Run all critic rules against a single section's HTML.
@@ -2756,8 +2810,9 @@ footer.svelte-1ax1toq { display: none !important; }
 import warnings as _warnings
 _warnings.filterwarnings("ignore", category=UserWarning, module=r"gradio.*")
 
-with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
-               css=CUSTOM_CSS, title="AI Website Builder Pro") as demo:
+APP_THEME = gr.themes.Soft(primary_hue="blue", neutral_hue="slate")
+
+with gr.Blocks(title="AI Website Builder Pro") as demo:
 
     # ── Site state (holds manifest + all generated HTML for edit mode) ──────
     site_state = gr.State({})
@@ -3205,4 +3260,4 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
 demo.queue()
 
 if __name__ == "__main__":
-    demo.launch(share=False)
+    demo.launch(share=False, theme=APP_THEME, css=CUSTOM_CSS)
