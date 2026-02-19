@@ -671,20 +671,50 @@ def _section_type_requirements(section_type: str, manifest: dict) -> str:
 # PHASE 5 — Page Assembler
 # Stitches generated sections into a complete, self-contained HTML file
 # ─────────────────────────────────────────────────────────────────────────────
-def build_page_head(manifest: dict, page: dict) -> str:
-    palette = manifest["color_palette"]
-    font_h  = manifest.get("font_heading", "Playfair Display")
-    font_b  = manifest.get("font_body", "Source Sans Pro")
-    fh_url  = font_h.replace(" ", "+")
-    fb_url  = font_b.replace(" ", "+")
+def build_page_head(manifest: dict, page: dict, site_url: str = "") -> str:
+    palette     = manifest["color_palette"]
+    font_h      = manifest.get("font_heading", "Playfair Display")
+    font_b      = manifest.get("font_body", "Source Sans Pro")
+    fh_url      = font_h.replace(" ", "+")
+    fb_url      = font_b.replace(" ", "+")
+    site_name   = manifest.get("site_name", "")
+    tagline     = manifest.get("tagline", "")
+    description = page.get("description", tagline) or tagline
+    page_title  = f"{page['title']} | {site_name}"
+    canonical   = f"{site_url.rstrip('/')}/{page['file']}" if site_url else ""
+    og_image    = manifest.get("og_image", "")   # set if Unsplash hero image found
+    primary     = palette["primary"]
+
+    seo_tags = f"""
+  <!-- SEO -->
+  <meta name="description" content="{description}">
+  <meta name="robots" content="index, follow">
+  <link rel="canonical" href="{canonical}">
+
+  <!-- Open Graph (Facebook / LinkedIn) -->
+  <meta property="og:type"        content="website">
+  <meta property="og:title"       content="{page_title}">
+  <meta property="og:description" content="{description}">
+  <meta property="og:url"         content="{canonical}">
+  <meta property="og:site_name"   content="{site_name}">
+  {"<meta property='og:image' content='" + og_image + "'>" if og_image else ""}
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card"        content="summary_large_image">
+  <meta name="twitter:title"       content="{page_title}">
+  <meta name="twitter:description" content="{description}">
+  {"<meta name='twitter:image' content='" + og_image + "'>" if og_image else ""}
+
+  <!-- Theme color (browser chrome on mobile) -->
+  <meta name="theme-color" content="{primary}">"""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{page['title']} | {manifest['site_name']}</title>
-  <meta name="description" content="{page.get('description', manifest.get('tagline', ''))}">
+  <title>{page_title}</title>
+  {seo_tags}
   <link href="https://fonts.googleapis.com/css2?family={fh_url}:wght@400;600;700;900&family={fb_url}:wght@300;400;600&display=swap" rel="stylesheet">
   <script>
     tailwind.config = {{
@@ -1023,13 +1053,12 @@ def _tag_sections(sections_html: list[str], section_plan: list[dict]) -> list[st
 
 
 def assemble_page(page: dict, manifest: dict, nav_html: str, footer_html: str,
-                  sections_html: list[str], section_plan: list[dict] = None) -> str:
-    head     = build_page_head(manifest, page)
-    # Tag sections with IDs for edit mode
+                  sections_html: list[str], section_plan: list[dict] = None,
+                  site_url: str = "") -> str:
+    head = build_page_head(manifest, page, site_url=site_url)
     if section_plan:
         sections_html = _tag_sections(sections_html, section_plan)
     main = "\n\n".join(sections_html)
-    # Inject page file identity into <body> for postMessage
     return f"""{head}
 <!-- data-page-file used by edit mode JS to identify which page is being edited -->
 <body class="bg-light text-dark antialiased" data-page-file="{page['file']}">
@@ -1047,53 +1076,158 @@ def assemble_page(page: dict, manifest: dict, nav_html: str, footer_html: str,
 </body>
 </html>"""
 
-# ─────────────────────────────────────────────────────────────────────────────
-# PHASE 6 — Post-processing (link fixer + markdown stripper)
-# ─────────────────────────────────────────────────────────────────────────────
-def fix_links(html: str, valid_files: list) -> str:
-    valid_set = set(valid_files)
 
-    def replace_href(match):
-        href = match.group(1)
-        if href.startswith(("http", "#", "mailto:", "tel:", "javascript")):
-            return match.group(0)
-        if href in valid_set:
-            return match.group(0)
-        basename = os.path.basename(href)
-        if basename in valid_set:
-            return f'href="{basename}"'
-        for vf in valid_files:
-            stem = vf.replace(".html", "")
-            if stem in href.lower():
-                return f'href="{vf}"'
-        return match.group(0)
+def build_sitemap(pages: list[dict], site_url: str) -> str:
+    """Generate sitemap.xml for all pages."""
+    base = site_url.rstrip("/")
+    urls = ""
+    for page in pages:
+        priority = "1.0" if page["file"] == "index.html" else "0.8"
+        urls += f"""  <url>
+    <loc>{base}/{page['file']}</loc>
+    <changefreq>monthly</changefreq>
+    <priority>{priority}</priority>
+  </url>\n"""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+{urls}</urlset>"""
 
-    return re.sub(r'href="([^"]*)"', replace_href, html)
 
-def clean_section_html(raw: str) -> str:
-    raw = re.sub(r"```html?\s*", "", raw).replace("```", "").strip()
-    sec_pos = raw.lower().find("<section")
-    if sec_pos >= 0:
-        raw = raw[sec_pos:]
-    end_pos = raw.lower().rfind("</section>")
-    if end_pos >= 0:
-        raw = raw[:end_pos + 10]
-    return raw
+def build_robots(site_url: str) -> str:
+    """Generate robots.txt."""
+    base = site_url.rstrip("/")
+    return f"""User-agent: *
+Allow: /
 
-# ─────────────────────────────────────────────────────────────────────────────
-# PHASE 7 — ZIP
-# ─────────────────────────────────────────────────────────────────────────────
-def build_zip(files: dict) -> str:
+Sitemap: {base}/sitemap.xml
+"""
+
+
+def build_zip(files: dict, manifest: dict = None, site_url: str = "") -> str:
+    """
+    Package all generated files into a ZIP.
+    Automatically adds sitemap.xml and robots.txt when site_url is provided.
+    """
+    all_files = dict(files)
+
+    # Add SEO files if we have a URL
+    if site_url and manifest:
+        pages = manifest.get("pages", [])
+        all_files["sitemap.xml"] = build_sitemap(pages, site_url)
+        all_files["robots.txt"]  = build_robots(site_url)
+
     folder = "generated_site"
     os.makedirs(folder, exist_ok=True)
-    for fname, content in files.items():
-        with open(os.path.join(folder, fname), "w", encoding="utf-8") as f:
+    for fname, content in all_files.items():
+        fpath = os.path.join(folder, fname)
+        os.makedirs(os.path.dirname(fpath), exist_ok=True)
+        with open(fpath, "w", encoding="utf-8") as f:
             f.write(content)
     zip_path = "website_package.zip"
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fname in files:
+        for fname in all_files:
             zf.write(os.path.join(folder, fname), fname)
     return zip_path
+
+# ─────────────────────────────────────────────────────────────────────────────
+# UNSPLASH IMAGE INJECTION
+#
+# Replaces gray placeholder <img> tags in generated HTML with real Unsplash
+# photos. Uses the free Source API (no auth required):
+#   https://source.unsplash.com/WIDTHxHEIGHT/?query
+# ─────────────────────────────────────────────────────────────────────────────
+_IMAGE_SIZES = {
+    "hero": "1600x900", "team": "400x400", "portrait": "400x500",
+    "card": "600x400",  "logo": "200x100", "default": "800x500",
+}
+
+def _unsplash_url(query: str, size: str = "800x500", seed: int = 0) -> str:
+    q = query.strip().replace(" ", ",")
+    return f"https://source.unsplash.com/{size}/?{q},{seed}"
+
+
+def inject_unsplash_images(html: str, section_spec: dict, seed_offset: int = 0) -> str:
+    """Replace placeholder <img> tags with real Unsplash photos."""
+    query = section_spec.get("image_query", "").strip()
+    if not query:
+        query = f"{section_spec.get('heading', '')} {section_spec.get('type', 'business')}".strip()
+    if not query:
+        query = "business professional"
+
+    seed = seed_offset
+    placeholder_patterns = ["placeholder", "picsum", "via.placeholder",
+                             "dummyimage", "placehold", "lorempixel"]
+
+    def is_placeholder_src(src):
+        if not src or src in ("#", "", "about:blank"): return True
+        return any(p in src.lower() for p in placeholder_patterns)
+
+    def replace_img(m):
+        nonlocal seed
+        tag = m.group(0)
+        src_m = re.search(r'src=["\']([^"\']*)["\']', tag)
+        src   = src_m.group(1) if src_m else ""
+        if not is_placeholder_src(src): return tag
+
+        cls_m = re.search(r'class=["\']([^"\']*)["\']', tag)
+        cls   = cls_m.group(1).lower() if cls_m else ""
+        q     = query
+        if any(x in cls for x in ("avatar", "portrait", "rounded-full")):
+            size = _IMAGE_SIZES["portrait"]; q = query + " person"
+        elif any(x in cls for x in ("hero", "banner", "cover")):
+            size = _IMAGE_SIZES["hero"]
+        elif "card" in cls or "thumb" in cls:
+            size = _IMAGE_SIZES["card"]
+        else:
+            size = _IMAGE_SIZES["default"]
+
+        url  = _unsplash_url(q, size, seed); seed += 1
+        new  = re.sub(r'src=["\'][^"\']*["\']', f'src="{url}"', tag)
+        if 'loading=' not in new: new = new.rstrip("/>").rstrip(">") + ' loading="lazy">'
+        if 'alt=' not in new or 'alt=""' in new:
+            new = re.sub(r'alt=["\'][^"\']*["\']', '', new)
+            new = new.rstrip("/>").rstrip(">") + f' alt="{query}">'
+        return new
+
+    html = re.sub(r'<img\b[^>]*>', replace_img, html)
+    return html
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# NETLIFY DEPLOY
+#
+# POST the ZIP to Netlify's public Sites API — returns a live *.netlify.app URL.
+# User provides NETLIFY_TOKEN as a Space secret or pastes it in the UI.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def netlify_deploy(zip_path: str, netlify_token: str) -> tuple[bool, str]:
+    """Deploy ZIP to Netlify. Returns (success, url_or_error)."""
+    import urllib.request, urllib.error
+
+    if not netlify_token.strip():
+        return False, "❌ Netlify token not provided. Get one at app.netlify.com/user/applications."
+    if not os.path.exists(zip_path):
+        return False, "❌ ZIP not found — build the site first."
+    try:
+        with open(zip_path, "rb") as f:
+            zip_data = f.read()
+        req = urllib.request.Request(
+            "https://api.netlify.com/api/v1/sites",
+            data=zip_data,
+            headers={"Content-Type": "application/zip",
+                     "Authorization": f"Bearer {netlify_token.strip()}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            result = json.loads(resp.read().decode())
+        url = result.get("ssl_url") or result.get("url", "")
+        return (True, url) if url else (False, f"❌ No URL returned: {result}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        return False, f"❌ Netlify error {e.code}: {body[:300]}"
+    except Exception as e:
+        return False, f"❌ Deploy failed: {e}"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ORCHESTRATION
@@ -1511,14 +1645,16 @@ def _plan_page_sections(args):
 def _gen_section_worker(args):
     """
     Worker: generate one section. Returns (index, clean_html).
-    On API failure after all retries, returns a clearly-marked fallback section
-    so the critic can flag and attempt a fix, rather than crashing the futures pool.
+    On API failure after all retries, returns a clearly-marked fallback section.
     """
     idx, section, page, manifest, general_brief, valid_files = args
     try:
         raw   = generate_section(section, page, manifest, general_brief, valid_files)
         clean = clean_section_html(raw)
         clean = fix_links(clean, valid_files)
+        # Inject real Unsplash images if the section spec has image_query
+        if section.get("has_image") or section.get("image_query"):
+            clean = inject_unsplash_images(clean, section, seed_offset=idx * 3)
         return idx, clean
     except Exception as e:
         err_msg = str(e)[:150].replace('"', "'")
@@ -1534,7 +1670,7 @@ def _gen_section_worker(args):
 
 
 def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
-                 page_briefs_json, progress=gr.Progress()):
+                 page_briefs_json, site_url="", progress=gr.Progress()):
 
     if not name.strip():
         yield (
@@ -1555,9 +1691,9 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
     except Exception:
         page_briefs = {}
 
-    brand      = color or "#2563eb"
-    # Must match _GROQ_SEMAPHORE value — no point queuing more workers than
-    # the semaphore lets through simultaneously
+    brand    = color or "#2563eb"
+    site_url = site_url.strip()
+    # Must match _GROQ_SEMAPHORE value
     MAX_WORKERS = 4
 
     # ── Phase 1: Manifest ─────────────────────────────────────────────────
@@ -1732,7 +1868,7 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
         # Phase 5: Assemble complete page
         log(f"    Assembling {pfile}…")
         full_html = assemble_page(page, manifest, nav_html_cur, footer_html_cur,
-                                  sections_html, section_plan)
+                                  sections_html, section_plan, site_url=site_url)
         generated_files[pfile]  = full_html
         page_previews[pfile]    = full_html
         available_pages.append(pfile)
@@ -1741,7 +1877,6 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
             first_source = full_html
 
         log(f"    ✅ {pfile} complete — now in dropdown")
-        # Emit final assembled page; page_choices grows so dropdown reflects new page
         yield emit(
             make_iframe(full_html, height=780),
             first_source,
@@ -1750,16 +1885,20 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
 
     log("\n" + "─" * 60)
 
-    # ── Phase 6: ZIP ──────────────────────────────────────────────────────
+    # ── Phase 6: ZIP (includes sitemap.xml + robots.txt) ──────────────────
     progress(0.97, desc="📦  Packaging ZIP…")
     log("📦  Phase 6 — Packaging")
-    zip_path = build_zip(generated_files)
-    log(f"✅ ZIP: {len(generated_files)} files")
+    zip_path = build_zip(generated_files, manifest=manifest, site_url=site_url)
+    log(f"✅ ZIP: {len(generated_files)} files" + (" + sitemap.xml + robots.txt" if site_url else ""))
     for f in generated_files:
         log(f"   📄 {f}")
+    if site_url:
+        log(f"   🗺️  sitemap.xml")
+        log(f"   🤖 robots.txt")
     log("─" * 60)
-    log("🎉  Done! ✏️ Enable Edit Mode to refine sections. Download ZIP when ready.")
-    log("🚀  Deploy free: drag folder to netlify.com/drop for an instant live URL.")
+    log("🎉  Done! ✏️ Enable Edit Mode to refine. 🚀 Deploy tab to go live.")
+    if site_url:
+        log(f"🌐 Site URL set: {site_url}")
 
     site_state_val = {
         "manifest":         manifest,
@@ -1769,6 +1908,7 @@ def run_pipeline(name, category, inspiration, general_brief, pages_raw, color,
         "valid_files":      valid_files,
         "general_brief":    general_brief,
         "current_page":     valid_files[0] if valid_files else "index.html",
+        "site_url":         site_url,
     }
 
     progress(1.0, desc="✅ Complete!")
@@ -2270,8 +2410,315 @@ def scrape_and_fill(url: str, pages_raw_current: str):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# UI
+# COMPONENT LIBRARY  (v9)
+#
+# Pre-built section blueprints. Each entry defines:
+#   id         — unique slug used as the new section's data-section-id
+#   name       — display label on the card
+#   icon       — emoji shown on the card
+#   category   — grouping label
+#   brief      — the content_brief injected into generate_section()
+#   layout     — layout_hint passed to the generator
 # ─────────────────────────────────────────────────────────────────────────────
+
+COMPONENT_LIBRARY = [
+    # ── Heroes ────────────────────────────────────────────────────────────
+    {"id":"hero-fullbleed","name":"Full-Bleed Hero","icon":"🌅","category":"Heroes",
+     "layout":"full-bleed",
+     "brief":"Full-viewport hero with a bold headline (H1), a one-sentence subheading, two CTA buttons (primary filled, secondary outlined). Dark gradient overlay on a high-contrast background color. Centered text. Scroll-down arrow at bottom."},
+    {"id":"hero-split","name":"Split Hero","icon":"⬛","category":"Heroes",
+     "layout":"split",
+     "brief":"50/50 split layout: left side has headline (H1), subheading, bullet list of 3 benefits, primary CTA button. Right side has a placeholder image (gray rounded rectangle, aspect-ratio 4/3). Responsive: stacks on mobile."},
+    {"id":"hero-minimal","name":"Minimal Hero","icon":"✦","category":"Heroes",
+     "layout":"centered",
+     "brief":"Clean minimal hero: large centered H1, short subheading, single CTA. Lots of white space. No background image. Subtle animated underline on the heading. Monochrome palette."},
+
+    # ── Features ──────────────────────────────────────────────────────────
+    {"id":"features-grid","name":"Features Grid","icon":"⚡","category":"Features",
+     "layout":"grid",
+     "brief":"6-feature grid (3×2 on desktop, 1-col on mobile). Each feature: icon (emoji or SVG), bold title, 2-sentence description. Section has a centered heading and subheading above the grid."},
+    {"id":"features-alternating","name":"Alternating Features","icon":"🔄","category":"Features",
+     "layout":"alternating",
+     "brief":"3 alternating image-text rows. Each row: image placeholder (left then right alternating), headline, paragraph, bullet list of 3 points. Subtle background color change between rows."},
+    {"id":"features-icons","name":"Icon Feature List","icon":"📋","category":"Features",
+     "layout":"list",
+     "brief":"Vertical list of 5 features, each with a colored icon circle, bold title, and 1-sentence description. Divider line between items. Clean, readable, no grid."},
+    {"id":"comparison-table","name":"Comparison Table","icon":"📊","category":"Features",
+     "layout":"table",
+     "brief":"HTML comparison table: rows are features, columns are 3 tiers (Basic/Pro/Enterprise). Checkmarks (✅) and crosses (❌) in cells. Highlighted 'recommended' column. Fully responsive with horizontal scroll on mobile."},
+
+    # ── Social Proof ──────────────────────────────────────────────────────
+    {"id":"testimonials","name":"Testimonials","icon":"💬","category":"Social Proof",
+     "layout":"grid",
+     "brief":"3 testimonial cards in a grid. Each card: star rating (5 stars ★★★★★), blockquote text (2–3 sentences of real praise), author photo placeholder (circular avatar), author name and job title/company. Section heading: 'What Our Clients Say'."},
+    {"id":"stats-bar","name":"Stats Bar","icon":"📈","category":"Social Proof",
+     "layout":"centered",
+     "brief":"Horizontal stats bar with 4 impressive metrics (e.g. '500+ clients', '19 years', '98% satisfaction', '$2M saved'). Each stat: large bold number, short label below. Contrasting dark background. No images."},
+    {"id":"logo-wall","name":"Client Logo Wall","icon":"🏢","category":"Social Proof",
+     "layout":"grid",
+     "brief":"'Trusted By' logo wall: section heading, then a 6-column grid of company logo placeholders (gray rounded rectangles, 120×40px each). Subtle background. Labels beneath each placeholder: 'Company Name'."},
+    {"id":"case-study","name":"Case Study","icon":"🏆","category":"Social Proof",
+     "layout":"split",
+     "brief":"Featured case study: left column has client name, challenge paragraph, solution paragraph, results list (3 bullet points with metrics). Right column has a large result stat (e.g. '312% ROI') in a colored box. CTA: 'Read Full Case Study'."},
+
+    # ── Content ───────────────────────────────────────────────────────────
+    {"id":"about-story","name":"About / Origin Story","icon":"📖","category":"Content",
+     "layout":"split",
+     "brief":"Brand story section: left has H2 heading, 3-paragraph narrative (founding year, mission, what makes us different). Right has a portrait placeholder image. Timeline of 4 milestones below the split."},
+    {"id":"team-grid","name":"Team Grid","icon":"👥","category":"Content",
+     "layout":"grid",
+     "brief":"Team member cards: 4 cards in a 2×2 grid (or 4-col on desktop). Each card: circular photo placeholder, name (bold), role/title, 2-sentence bio, LinkedIn and Twitter icon links. Section heading: 'Meet the Team'."},
+    {"id":"faq-accordion","name":"FAQ Accordion","icon":"❓","category":"Content",
+     "layout":"list",
+     "brief":"FAQ section with 6 questions grouped under 2 categories. Pure JS accordion: clicking a question expands/collapses the answer with smooth height transition. Chevron rotates on open. No dependencies. Section heading and subheading at top."},
+    {"id":"timeline","name":"Timeline","icon":"📅","category":"Content",
+     "layout":"list",
+     "brief":"Vertical timeline of 5 milestones: left side shows year, right side shows event title and 1-sentence description. Connected by a vertical line with dot markers. Alternating left/right on desktop."},
+
+    # ── Conversion ────────────────────────────────────────────────────────
+    {"id":"pricing-table","name":"Pricing Table","icon":"💳","category":"Conversion",
+     "layout":"grid",
+     "brief":"3-tier pricing: Starter / Pro (highlighted as 'Most Popular' with badge) / Enterprise. Each tier: plan name, price, billing period, feature list (5 items, ✅ or greyed out), CTA button. Fully styled with brand colors."},
+    {"id":"cta-banner","name":"CTA Banner","icon":"🎯","category":"Conversion",
+     "layout":"centered",
+     "brief":"Bold CTA section: large H2 heading, 1-sentence description, two buttons (primary 'Get Started', secondary 'Learn More'). High-contrast background (brand color or dark). Optional: email input field + subscribe button variant."},
+    {"id":"newsletter","name":"Newsletter Signup","icon":"📧","category":"Conversion",
+     "layout":"centered",
+     "brief":"Email capture section: H2 heading ('Stay in the Loop'), short description, email input + 'Subscribe' button inline. Privacy note below ('No spam. Unsubscribe anytime.'). Light background, centered, compact."},
+    {"id":"contact-form","name":"Contact Form","icon":"📬","category":"Conversion",
+     "layout":"split",
+     "brief":"Contact section: left has contact info (address, phone, email, hours) as icon+text list. Right has a styled form: Full Name, Email, Phone, Subject dropdown, Message textarea, Submit button. All fields labeled. No backend required (form just has action='#')."},
+
+    # ── Media ─────────────────────────────────────────────────────────────
+    {"id":"gallery","name":"Image Gallery","icon":"🖼️","category":"Media",
+     "layout":"masonry",
+     "brief":"12-image masonry gallery with filter buttons (All / Category A / Category B / Category C). Clicking an image opens a JS lightbox: full-screen overlay, prev/next arrows, close button (Escape key). No external libraries — pure JS."},
+    {"id":"portfolio-grid","name":"Portfolio Grid","icon":"💼","category":"Media",
+     "layout":"grid",
+     "brief":"8 project cards: image placeholder, project name, category badge, 1-sentence description, 'View Project' button. Filter buttons by category above the grid. Hover reveals overlay with project name. Responsive 4→2→1 columns."},
+    {"id":"video-section","name":"Video Section","icon":"▶️","category":"Media",
+     "layout":"centered",
+     "brief":"Video embed section: centered H2 heading, short description, then a 16:9 video placeholder (dark gray box with white play button SVG). Below: 3 feature callout pills. The placeholder div has class 'video-placeholder'."},
+]
+
+# Group by category for rendering
+_COMP_CATEGORIES = {}
+for _c in COMPONENT_LIBRARY:
+    _COMP_CATEGORIES.setdefault(_c["category"], []).append(_c)
+
+
+def _render_component_library_html() -> str:
+    """Render the component library as a clickable HTML grid."""
+    cat_colors = {
+        "Heroes":       "#6366f1",
+        "Features":     "#0ea5e9",
+        "Social Proof": "#10b981",
+        "Content":      "#f59e0b",
+        "Conversion":   "#ef4444",
+        "Media":        "#8b5cf6",
+    }
+    cards_html = ""
+    for cat, comps in _COMP_CATEGORIES.items():
+        color = cat_colors.get(cat, "#64748b")
+        cards_html += f"""
+        <div style="margin-bottom:8px;">
+          <div style="font-size:0.7rem;font-weight:800;text-transform:uppercase;
+                      letter-spacing:1.5px;color:{color};margin-bottom:6px;
+                      padding:0 2px;">{cat}</div>
+          <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:6px;">
+        """
+        for comp in comps:
+            cards_html += f"""
+            <button
+              onclick="selectComponent({repr(comp['id'])},{repr(comp['name'])},{repr(comp['brief'])},{repr(comp['layout'])})"
+              style="display:flex;flex-direction:column;align-items:flex-start;
+                     padding:10px 12px;border:1.5px solid #e2e8f0;border-radius:8px;
+                     background:white;cursor:pointer;text-align:left;
+                     transition:all 0.15s;gap:4px;width:100%;"
+              onmouseover="this.style.borderColor='{color}';this.style.background='#f8fafc';"
+              onmouseout="this.style.borderColor='#e2e8f0';this.style.background='white';"
+            >
+              <span style="font-size:1.3rem;">{comp['icon']}</span>
+              <span style="font-size:0.75rem;font-weight:700;color:#1e293b;
+                           line-height:1.2;">{comp['name']}</span>
+            </button>
+            """
+        cards_html += "</div></div>"
+
+    return f"""
+<div id="comp-library" style="font-family:system-ui,sans-serif;padding:4px 0;">
+
+  <div id="comp-selected-banner" style="
+    display:none;margin-bottom:10px;padding:10px 14px;
+    background:#f0fdf4;border:1.5px solid #86efac;border-radius:8px;
+    font-size:0.82rem;color:#166534;font-weight:600;">
+    ✅ <span id="comp-selected-name"></span> selected — fill in the fields below and click Inject.
+  </div>
+
+  {cards_html}
+</div>
+
+<script>
+function selectComponent(id, name, brief, layout) {{
+  // Show confirmation banner
+  document.getElementById('comp-selected-banner').style.display = 'block';
+  document.getElementById('comp-selected-name').textContent = name;
+
+  // Write to hidden bridge textbox so Gradio picks it up
+  var box = document.getElementById('comp-trigger-box');
+  if (!box) {{
+    // Find by label fallback
+    var inputs = document.querySelectorAll('textarea, input[type=text]');
+    for (var i=0; i<inputs.length; i++) {{
+      if (inputs[i].id && inputs[i].id.includes('comp-trigger')) {{
+        box = inputs[i]; break;
+      }}
+    }}
+  }}
+  if (box) {{
+    var nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLTextAreaElement.prototype, 'value'
+    ) || Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+    if (nativeInputValueSetter && nativeInputValueSetter.set) {{
+      nativeInputValueSetter.set.call(box, JSON.stringify({{id:id,name:name,brief:brief,layout:layout}}));
+    }} else {{
+      box.value = JSON.stringify({{id:id,name:name,brief:brief,layout:layout}});
+    }}
+    box.dispatchEvent(new Event('input', {{bubbles:true}}));
+    box.dispatchEvent(new Event('change', {{bubbles:true}}));
+  }}
+}}
+</script>
+"""
+
+
+def inject_section(comp_json: str, target_page: str, after_section: str,
+                   inject_prompt_extra: str, site_state: dict):
+    """
+    Generate a new section from a component blueprint and splice it into a page.
+    Yields (status, preview_html, source_html, zip_path, new_state).
+    """
+    if not site_state or "generated_files" not in site_state:
+        yield "⚠️ Build a site first before injecting components.", gr.update(), gr.update(), gr.update(), site_state
+        return
+    if not comp_json.strip():
+        yield "⚠️ Select a component from the library first.", gr.update(), gr.update(), gr.update(), site_state
+        return
+
+    try:
+        comp = json.loads(comp_json)
+    except Exception:
+        yield "⚠️ Invalid component selection.", gr.update(), gr.update(), gr.update(), site_state
+        return
+
+    manifest        = site_state.get("manifest", {})
+    generated_files = dict(site_state.get("generated_files", {}))
+    section_plans   = site_state.get("section_plans", {})
+    nav_footer_cache= site_state.get("nav_footer_cache", {})
+    valid_files     = site_state.get("valid_files", [target_page])
+    general_brief   = site_state.get("general_brief", "")
+
+    if target_page not in generated_files:
+        yield f"⚠️ Page '{target_page}' not found.", gr.update(), gr.update(), gr.update(), site_state
+        return
+
+    # Build section spec from component blueprint
+    full_brief = comp["brief"]
+    if inject_prompt_extra.strip():
+        full_brief += f"\n\nAdditional instructions: {inject_prompt_extra.strip()}"
+
+    section_spec = {
+        "id":            comp["id"],
+        "type":          comp["id"],
+        "heading":       comp["name"],
+        "content_brief": full_brief,
+        "layout_hint":   comp.get("layout", "centered"),
+        "has_image":     False,
+        "image_query":   "",
+    }
+
+    # Find page object from manifest
+    page_obj = next(
+        (p for p in manifest.get("pages", []) if p["file"] == target_page),
+        {"file": target_page, "title": target_page, "description": ""},
+    )
+
+    yield f"⚙️ Generating '{comp['name']}' for {target_page}…", gr.update(), gr.update(), gr.update(), site_state
+
+    try:
+        raw         = generate_section(section_spec, page_obj, manifest, general_brief, valid_files)
+        new_section = clean_section_html(raw)
+        new_section = fix_links(new_section, valid_files)
+        # Tag with component id
+        new_section = re.sub(r"<section(\s)", f'<section data-section-id="{comp["id"]}"\\1', new_section, count=1)
+        new_section = re.sub(r"<section>",    f'<section data-section-id="{comp["id"]}">',  new_section, count=1)
+    except Exception as e:
+        yield f"❌ Generation failed: {e}", gr.update(), gr.update(), gr.update(), site_state
+        return
+
+    # Splice into page: insert after `after_section` if specified, else append before </body>
+    old_html = generated_files[target_page]
+    if after_section.strip():
+        spliced = _insert_after_section(old_html, after_section.strip(), new_section)
+    else:
+        # Append just before </body>
+        if "</body>" in old_html:
+            spliced = old_html.replace("</body>", new_section + "\n</body>", 1)
+        else:
+            spliced = old_html + new_section
+
+    generated_files[target_page] = spliced
+
+    # Update section plan so the component is known for future edits
+    plan = section_plans.get(target_page, [])
+    plan.append(section_spec)
+    section_plans[target_page] = plan
+
+    zip_path = build_zip(generated_files)
+
+    new_state = dict(site_state)
+    new_state["generated_files"] = generated_files
+    new_state["section_plans"]   = section_plans
+
+    preview_html = make_iframe(spliced, height=780)
+    source_html  = generated_files.get("index.html", spliced)
+
+    yield (
+        f"✅ '{comp['name']}' injected into {target_page}. ZIP updated.",
+        preview_html, source_html, zip_path, new_state,
+    )
+
+
+def _insert_after_section(html: str, after_id: str, new_section: str) -> str:
+    """Find the section with data-section-id=after_id and insert new_section immediately after it."""
+    target = f'data-section-id="{after_id}"'
+    start  = html.find(target)
+    if start == -1:
+        # Section ID not found — append before </body>
+        return html.replace("</body>", new_section + "\n</body>", 1) if "</body>" in html else html + new_section
+
+    # Walk backward from the attribute to find the opening <section tag
+    sec_start = html.rfind("<section", 0, start)
+    if sec_start == -1:
+        sec_start = start
+
+    # Now walk forward with depth counter to find the matching </section>
+    pos   = sec_start
+    depth = 0
+    found_open = False
+    while pos < len(html):
+        if html[pos:pos+8].lower() == "<section":
+            depth += 1
+            found_open = True
+        elif html[pos:pos+10].lower() == "</section>":
+            depth -= 1
+            if found_open and depth == 0:
+                end = pos + 10
+                return html[:end] + "\n" + new_section + html[end:]
+        pos += 1
+
+    # Couldn't find close tag — append before </body>
+    return html.replace("</body>", new_section + "\n</body>", 1) if "</body>" in html else html + new_section
 CUSTOM_CSS = """
 .gradio-container { max-width: 1560px !important; }
 #build-btn {
@@ -2292,6 +2739,14 @@ CUSTOM_CSS = """
     background: linear-gradient(135deg, #f59e0b, #d97706) !important;
     border: none !important; font-weight: 700 !important; color: white !important;
 }
+#inject-btn {
+    background: linear-gradient(135deg, #8b5cf6, #6d28d9) !important;
+    border: none !important; font-weight: 700 !important; color: white !important;
+}
+#netlify-btn {
+    background: linear-gradient(135deg, #00ad9f, #00c7b7) !important;
+    border: none !important; font-weight: 700 !important; color: white !important;
+}
 .edit-panel { border: 2px solid #0ea5e9 !important; border-radius: 10px !important; }
 /* Smooth viewport transition when toggling device widths */
 #preview-viewport { transition: width 0.3s cubic-bezier(0.4,0,0.2,1) !important; }
@@ -2308,9 +2763,9 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
     site_state = gr.State({})
 
     gr.Markdown("""
-    # 🏗️ AI Website Builder Pro  `v8 — All-Page Streaming`
-    **Every page streams live as it builds.** The preview switches to each page automatically —  
-    watch hero sections, grids, and CTAs appear in real time across your whole site.
+    # 🏗️ AI Website Builder Pro  `v10 — Real Images · SEO · Netlify Deploy`
+    **Unsplash photos · Open Graph meta · sitemap.xml · one-click Netlify deploy.**  
+    Parallel generation · Auto critic · Mobile preview · All-page streaming · Click-to-edit · 22 components.
     """)
 
     with gr.Row():
@@ -2365,6 +2820,14 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
 
             build_btn = gr.Button("🚀  Build Professional Website",
                                   variant="primary", elem_id="build-btn")
+
+            with gr.Group():
+                gr.Markdown("### 🌐 Site URL  <small>(optional — enables SEO + sitemap)</small>")
+                site_url_input = gr.Textbox(
+                    label="Your domain or Netlify URL",
+                    placeholder="https://yoursite.netlify.app  or  https://yoursite.com",
+                    info="Used for canonical URLs, Open Graph tags, and sitemap.xml. Leave blank to skip.",
+                )
 
         # ── RIGHT PANEL ─────────────────────────────────────────────────────
         with gr.Column(scale=2):
@@ -2445,18 +2908,83 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
                     gr.Markdown("""
                     ### Your website package:
                     **✅ Edit Mode** — click any section, type a change, regenerate in seconds  
-                    **✅ Section-by-section quality** — each block gets its own dedicated AI call  
-                    **✅ Self-contained HTML** — Tailwind, fonts, styles, JS all embedded inline  
-                    **✅ Consistent nav & footer** — active link highlighting on every page  
-                    **✅ Built-in interactivity** — accordion FAQ, contact form, gallery lightbox
-
-                    ---
-                    **Deploy free in 30 seconds:**
-                    1. Download and unzip
-                    2. Drag the folder to **[netlify.com/drop](https://app.netlify.com/drop)**
-                    3. Get a live `https://yoursite.netlify.app` URL instantly
+                    **✅ Real photos** — Unsplash images replace placeholders automatically  
+                    **✅ SEO ready** — title, meta description, Open Graph, Twitter Card, canonical URL  
+                    **✅ sitemap.xml + robots.txt** — included when you set a Site URL  
+                    **✅ Self-contained HTML** — Tailwind, fonts, styles, JS all embedded inline
                     """)
                     download = gr.File(label="⬇️  Download Website ZIP")
+
+                    gr.Markdown("---\n### 🚀 One-Click Netlify Deploy")
+                    gr.Markdown(
+                        "<small>Get your free token at "
+                        "[app.netlify.com/user/applications](https://app.netlify.com/user/applications) "
+                        "→ **New access token**. Or add `NETLIFY_TOKEN` as a Space secret to pre-fill it.</small>"
+                    )
+                    with gr.Row():
+                        netlify_token_input = gr.Textbox(
+                            label="Netlify Personal Access Token",
+                            placeholder="nfp_xxxx…  (or set NETLIFY_TOKEN secret)",
+                            value=os.environ.get("NETLIFY_TOKEN", ""),
+                            type="password", scale=3,
+                        )
+                        netlify_btn = gr.Button(
+                            "🚀 Deploy to Netlify",
+                            variant="primary", elem_id="netlify-btn", scale=1,
+                        )
+                    netlify_status = gr.Textbox(
+                        label="Deploy Status", interactive=False, lines=2,
+                        placeholder="Click Deploy after building your site…",
+                    )
+
+                with gr.TabItem("🧩 Components"):
+                    gr.Markdown(
+                        "### 🧩 Component Library\n"
+                        "Click any component to select it, choose a target page and insert position, then click **Inject**.\n"
+                        "The new section is generated fresh using your site's brand colors and content."
+                    )
+
+                    # Rendered component grid (pure HTML + JS)
+                    gr.HTML(_render_component_library_html())
+
+                    # Hidden bridge textbox — JS writes JSON here on card click
+                    comp_trigger = gr.Textbox(
+                        visible=False, elem_id="comp-trigger-box", label="comp_trigger",
+                    )
+                    # Stores the selected component JSON for the inject handler
+                    comp_selected_json = gr.State("")
+
+                    with gr.Row():
+                        comp_target_page = gr.Dropdown(
+                            label="Inject into page",
+                            choices=["index.html"], value="index.html",
+                            interactive=True, allow_custom_value=True, scale=2,
+                        )
+                        comp_after_section = gr.Textbox(
+                            label="Insert after section ID (leave blank = append at end)",
+                            placeholder="e.g. hero, features, testimonials…",
+                            scale=2,
+                        )
+
+                    comp_extra_prompt = gr.TextArea(
+                        label="Additional instructions (optional)",
+                        placeholder=(
+                            "Customize the component further, e.g.:\n"
+                            "• 'Use 4 columns instead of 3'\n"
+                            "• 'Make the background dark navy'\n"
+                            "• 'Include real pricing: $29/mo, $79/mo, $199/mo'"
+                        ),
+                        lines=3,
+                    )
+
+                    inject_btn = gr.Button(
+                        "🧩  Inject Component into Page",
+                        variant="primary", elem_id="inject-btn",
+                    )
+                    inject_log = gr.Textbox(
+                        label="Inject Status", interactive=False, lines=2,
+                        placeholder="Select a component above then click Inject…",
+                    )
 
     # ── Wiring ──────────────────────────────────────────────────────────────
 
@@ -2471,10 +2999,9 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
 
     # ── Build — streams preview+log+source+zip+state+page_choices ───────────
     def on_build(name_v, cat_v, insp_v, brief_v, pages_v, color_v, briefs_v,
-                 progress=gr.Progress()):
+                 site_url_v, progress=gr.Progress()):
         brand = color_v or "#2563eb"
         pages_list = [p.strip() for p in pages_v.split(",") if p.strip()]
-        # Immediate feedback
         yield (
             make_loading_screen("Initialising…", brand),
             "🚀 Build started…",
@@ -2482,27 +3009,22 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
             gr.update(choices=pages_list or ["index.html"], value=(pages_list or ["index.html"])[0]),
         )
         for result in run_pipeline(name_v, cat_v, insp_v, brief_v, pages_v,
-                                   color_v, briefs_v, progress):
-            # run_pipeline yields 6-tuple: log, preview, source, zip, state, page_choices
+                                   color_v, briefs_v, site_url=site_url_v,
+                                   progress=progress):
             log_v, prev_v, src_v, zip_v, state_v, pg_choices = result
-
             if pg_choices:
-                # Single item = "switch to this page now" (mid-build page transition)
-                # Multiple items = "update dropdown choices" (page completed)
                 if len(pg_choices) == 1:
-                    # Actively building this page — switch dropdown to it
                     dd_update = gr.update(value=pg_choices[0])
                 else:
-                    # Multiple pages done — update full choices list, keep current value
                     dd_update = gr.update(choices=pg_choices, value=pg_choices[-1])
             else:
                 dd_update = gr.update()
-
             yield prev_v, log_v, src_v, zip_v, state_v, dd_update
 
     build_btn.click(
         on_build,
-        inputs=[name, category, inspiration, general_brief, pages_raw, color, page_briefs_box],
+        inputs=[name, category, inspiration, general_brief, pages_raw, color,
+                page_briefs_box, site_url_input],
         outputs=[preview, log_out, code_out, download, site_state, preview_page_dd],
     )
 
@@ -2600,9 +3122,82 @@ with gr.Blocks(theme=gr.themes.Soft(primary_hue="blue", neutral_hue="slate"),
         outputs=[edit_log, preview, code_out, download, site_state],
     )
 
+    # ── Component library — bridge + inject ───────────────────────────────
+
+    def on_comp_trigger(trigger_json):
+        """JS clicked a component card — store its JSON and show its name."""
+        if not trigger_json or not trigger_json.strip():
+            return gr.update(), ""
+        try:
+            comp = json.loads(trigger_json)
+            return gr.update(value=trigger_json), trigger_json
+        except Exception:
+            return gr.update(), ""
+
+    comp_trigger.change(
+        on_comp_trigger,
+        inputs=[comp_trigger],
+        outputs=[comp_trigger, comp_selected_json],
+    )
+
+    def on_inject(comp_json, target_page, after_sec, extra_prompt, state,
+                  progress=gr.Progress()):
+        progress(0.1, desc="🧩 Generating component…")
+        for result in inject_section(comp_json, target_page, after_sec, extra_prompt, state):
+            status, prev_v, src_v, zip_v, new_state = result
+            progress(0.9, desc="Updating preview…")
+            yield status, prev_v, src_v, zip_v, new_state
+        progress(1.0, desc="✅ Done")
+
+    inject_btn.click(
+        on_inject,
+        inputs=[comp_selected_json, comp_target_page, comp_after_section,
+                comp_extra_prompt, site_state],
+        outputs=[inject_log, preview, code_out, download, site_state],
+    )
+
+    # Keep comp_target_page dropdown in sync with available pages
+    def sync_comp_page_dd(state):
+        pages = list(state.get("generated_files", {}).keys())
+        if not pages:
+            return gr.update()
+        return gr.update(choices=pages, value=pages[0])
+
+    site_state.change(
+        sync_comp_page_dd,
+        inputs=[site_state],
+        outputs=[comp_target_page],
+    )
+
+    # ── Netlify one-click deploy ──────────────────────────────────────────
+    def on_netlify(token, state):
+        zip_path = "website_package.zip"
+        # Try to get zip from state-stored site info
+        if not os.path.exists(zip_path):
+            yield "❌ No ZIP found — build your site first."
+            return
+
+        yield "🚀 Deploying to Netlify…"
+        success, result = netlify_deploy(zip_path, token)
+
+        if success:
+            site_url = state.get("site_url", "")
+            hint = ""
+            if not site_url:
+                hint = f"\n💡 Tip: paste **{result}** into the Site URL field and rebuild to enable SEO + sitemap."
+            yield f"✅ Live at: {result}{hint}"
+        else:
+            yield result
+
+    netlify_btn.click(
+        on_netlify,
+        inputs=[netlify_token_input, site_state],
+        outputs=[netlify_status],
+    )
+
     gr.Markdown("""
     ---
-    💡 **Workflow:** Paste URL → Scrape → Build → Enable Edit Mode → click any section → describe change → Regenerate → Download
+    💡 **Workflow:** Paste URL → Scrape → Set Site URL → Build → 🧩 Components → Edit Mode → 🚀 Deploy
     """)
 
 # queue() must be called at module level for HuggingFace Spaces
